@@ -40,12 +40,24 @@ STOP_FLAGS_DIR = APP_DATA_DIR / "sidecar_data" / SIDECAR_ID / "data" / "stop_fla
 DEFAULT_MESSAGE = "已由手机远程急停（AGY Remote）"
 
 
+def _configure_utf8_stdio() -> None:
+    """在 Windows cmd/PowerShell 环境下强制标准输入输出使用 UTF-8，避免中文急停提示触发 GBK 编码错误。"""
+    for stream in (sys.stdin, sys.stdout):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def _emit(obj: dict) -> None:
     sys.stdout.write(json.dumps(obj, ensure_ascii=False))
     sys.stdout.flush()
 
 
 def main() -> int:
+    _configure_utf8_stdio()
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}

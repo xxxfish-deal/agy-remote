@@ -240,10 +240,281 @@ class TestStopGuardHook(unittest.TestCase):
                 json.dumps({"message": "手动急停测试", "expires_at": time.time() + 60}),
                 encoding="utf-8",
             )
-            proc = subprocess.run(cmd, input=payload, text=True, capture_output=True, env=env, check=True)
+            proc = subprocess.run(
+                cmd,
+                input=payload,
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                env=env,
+                check=True,
+            )
             out = json.loads(proc.stdout)
             self.assertEqual(out.get("terminationBehavior"), "terminate")
+            self.assertEqual(
+                out["injectSteps"][0]["errorMessage"]["userMessage"],
+                "手动急停测试",
+            )
             self.assertFalse(flag_file.exists())
+
+
+class TestWindowsCompatibility(unittest.TestCase):
+    def test_agentapi_bin_discovers_windows_bat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            bat_path = bin_dir / "agentapi.bat"
+            bat_path.write_text("@echo off\r\necho ok\r\n", encoding="utf-8")
+
+            mod = _load_server_module(
+                {
+                    "ANTIGRAVITY_APP_DATA_DIR": tmp,
+                    "BOARD_BIND_HOST": "127.0.0.1",
+                    "BOARD_ACCESS_TOKEN": "",
+                }
+            )
+            orig_which = mod.shutil.which
+            orig_name = mod.os.name
+            try:
+                mod.shutil.which = lambda _name: None
+                mod.os.name = "nt"
+                found = mod._agentapi_bin()
+                self.assertEqual(Path(found).resolve(), bat_path.resolve())
+            finally:
+                mod.shutil.which = orig_which
+                mod.os.name = orig_name
+
+    def test_prepare_agentapi_args_handles_windows_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = _load_server_module({"ANTIGRAVITY_APP_DATA_DIR": tmp})
+            bat_args = mod._prepare_agentapi_args(
+                r"C:\Users\demo\.gemini\antigravity\bin\agentapi.bat",
+                ["send-message", "cid-1", "第一行\r\n第二行 100% 完成\n第三行"],
+                is_windows=True,
+            )
+            self.assertEqual(bat_args[2], "第一行 第二行 100%% 完成 第三行")
+
+            # 非批处理可执行文件保持原样不改写多行内容
+            exe_args = mod._prepare_agentapi_args(
+                r"C:\Users\demo\.gemini\antigravity\bin\agentapi.exe",
+                ["send-message", "cid-1", "line1\nline2 50%"],
+                is_windows=True,
+            )
+            self.assertEqual(exe_args[2], "line1\nline2 50%")
+
+    def test_stop_hook_detection_supports_plugin_hooks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "config"
+            plugin_dir = cfg_dir / "plugins" / "agy-remote"
+            plugin_dir.mkdir(parents=True, exist_ok=True)
+            (plugin_dir / "plugin.json").write_text(
+                json.dumps({"name": "agy-remote"}),
+                encoding="utf-8",
+            )
+            (plugin_dir / "hooks.json").write_text(
+                json.dumps(
+                    {
+                        "agy-remote-stop": {
+                            "enabled": True,
+                            "PreInvocation": [
+                                {"type": "command", "command": "python ./hooks/agy_remote_stop_guard.py"}
+                            ],
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            mod = _load_server_module({"ANTIGRAVITY_APP_DATA_DIR": tmp})
+            mod.CONFIG_DIR = cfg_dir
+            mod.HOOKS_CONFIG_PATH = cfg_dir / "hooks.json"
+
+            # 插件默认启用 -> 检测到急停 Hook
+            self.assertTrue(mod._is_stop_hook_configured())
+
+            # config.json 显式禁用插件 -> 不应再识别为已启用
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"plugins": {"agy-remote": {"enabled": False}}}),
+                encoding="utf-8",
+            )
+            self.assertFalse(mod._is_stop_hook_configured())
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only batch execution & PowerShell 5.1 sandbox test")
+    def test_run_agentapi_utf8_and_multiline_on_windows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            bat_path = bin_dir / "agentapi.bat"
+            bat_path.write_text(
+                f'@echo off\r\n"{sys.executable}" -c "import sys; print(\'OK:\' + \'|\'.join(sys.argv[1:]))" %*\r\n',
+                encoding="utf-8",
+            )
+
+            mod = _load_server_module({"ANTIGRAVITY_APP_DATA_DIR": tmp})
+            orig_which = mod.shutil.which
+            try:
+                mod.shutil.which = lambda _name: str(bat_path)
+                ok, out, err = mod.run_agentapi(["send-message", "cid-1", "你好\n世界 100%"])
+                self.assertTrue(ok, f"run_agentapi failed: {err}")
+                self.assertIn("你好 世界 100%", out)
+            finally:
+                mod.shutil.which = orig_which
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only PowerShell install/uninstall sandbox test")
+    def test_install_and_uninstall_ps1_sandbox(self):
+        install_ps1 = REPO_ROOT / "scripts" / "install.ps1"
+        uninstall_ps1 = REPO_ROOT / "scripts" / "uninstall.ps1"
+        with tempfile.TemporaryDirectory() as tmp_home:
+            env = os.environ.copy()
+            env["USERPROFILE"] = tmp_home
+
+            # 1. 插件模式安装（兼容 Windows PowerShell 5.1）
+            proc1 = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(install_ps1),
+                    "-Mode",
+                    "plugin",
+                    "-BindHost",
+                    "10.0.0.2",
+                    "-Port",
+                    "4090",
+                    "-ProjectId",
+                    "11111111-2222-3333-4444-555555555555",
+                    "-Yes",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(proc1.returncode, 0, proc1.stdout + "\n" + proc1.stderr)
+
+            cfg_dir = Path(tmp_home) / ".gemini" / "config"
+            sc_path = cfg_dir / "plugins" / "agy-remote" / "sidecars" / "agy-remote" / "sidecar.json"
+            self.assertTrue(sc_path.is_file())
+            sc_data = json.loads(sc_path.read_text(encoding="utf-8"))
+            self.assertTrue(sc_data.get("has_web_ui"))
+            cfg_mid = json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                cfg_mid["sidecars"]["agy-remote/agy-remote"].get("projectId"),
+                "11111111-2222-3333-4444-555555555555",
+            )
+            tok1 = sc_data["env"]["BOARD_ACCESS_TOKEN"]
+            self.assertTrue(len(tok1) >= 24)
+
+            # 2. 再次安装并带 -KeepToken 应保留原口令
+            proc2 = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(install_ps1),
+                    "-Mode",
+                    "plugin",
+                    "-BindHost",
+                    "10.0.0.2",
+                    "-Port",
+                    "4090",
+                    "-KeepToken",
+                    "-Yes",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + "\n" + proc2.stderr)
+            tok2 = json.loads(sc_path.read_text(encoding="utf-8"))["env"]["BOARD_ACCESS_TOKEN"]
+            self.assertEqual(tok1, tok2)
+
+            # 3. 卸载脚本应完整清理插件目录与 config.json 条目
+            proc3 = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(uninstall_ps1),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(proc3.returncode, 0, proc3.stdout + "\n" + proc3.stderr)
+            self.assertFalse((cfg_dir / "plugins" / "agy-remote").exists())
+            cfg_after = json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertNotIn("agy-remote", cfg_after.get("plugins", {}))
+            self.assertNotIn("agy-remote/agy-remote", cfg_after.get("sidecars", {}))
+
+    def test_stop_endpoint_reads_running_status_from_db(self):
+        import sqlite3
+
+        cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "conversation_summaries.db"
+            con = sqlite3.connect(str(db_path))
+            con.execute(
+                """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    status TEXT,
+                    not_fully_idle INTEGER,
+                    killed INTEGER
+                )
+                """
+            )
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)",
+                (cid, "CASCADE_RUN_STATUS_RUNNING", 1, 0),
+            )
+            con.commit()
+            con.close()
+
+            mod = _load_server_module(
+                {
+                    "ANTIGRAVITY_APP_DATA_DIR": tmp,
+                    "BOARD_SIDECAR_ID": "agy-remote-test",
+                    "BOARD_BIND_HOST": "127.0.0.1",
+                    "BOARD_ACCESS_TOKEN": "",
+                }
+            )
+            httpd = mod.BoardHTTPServer(("127.0.0.1", 0), mod.BoardHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "POST",
+                    f"/api/conversations/{cid}/stop",
+                    body=json.dumps({"message": "测试急停"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                data = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+                self.assertEqual(resp.status, 200, data)
+                self.assertTrue(data.get("ok"))
+                flag_file = Path(tmp) / "sidecar_data" / "agy-remote-test" / "data" / "stop_flags" / f"{cid}.json"
+                self.assertTrue(flag_file.is_file())
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == "__main__":

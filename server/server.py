@@ -716,11 +716,11 @@ def _is_token_valid(candidate: str) -> bool:
     return hmac.compare_digest(candidate.strip(), ACCESS_TOKEN)
 
 
-def _is_stop_hook_configured() -> bool:
+def _has_stop_guard_entry(hooks_path: Path) -> bool:
     try:
-        if not HOOKS_CONFIG_PATH.is_file():
+        if not hooks_path.is_file():
             return False
-        raw = json.loads(HOOKS_CONFIG_PATH.read_text(encoding="utf-8"))
+        raw = json.loads(hooks_path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return False
         for entry in raw.values():
@@ -734,6 +734,50 @@ def _is_stop_hook_configured() -> bool:
                     cmd = str((item or {}).get("command") or "")
                     if "stop_guard.py" in cmd or "easytier_stop_guard.py" in cmd:
                         return True
+    except Exception:
+        return False
+    return False
+
+
+def _is_plugin_enabled(plugin_dir: Path, cfg_plugins: dict[str, Any]) -> bool:
+    entry = cfg_plugins.get(plugin_dir.name)
+    if isinstance(entry, dict) and isinstance(entry.get("enabled"), bool):
+        return bool(entry["enabled"])
+    manifest_path = plugin_dir / "plugin.json"
+    try:
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(manifest, dict) and manifest.get("disabled") is True:
+                return False
+    except Exception:
+        pass
+    return True
+
+
+def _is_stop_hook_configured() -> bool:
+    if _has_stop_guard_entry(HOOKS_CONFIG_PATH):
+        return True
+    # 兼容插件形态安装：扫描已启用插件根目录下的 hooks.json
+    plugins_dir = CONFIG_DIR / "plugins"
+    if not plugins_dir.is_dir():
+        return False
+    cfg_plugins: dict[str, Any] = {}
+    try:
+        cfg_path = CONFIG_DIR / "config.json"
+        if cfg_path.is_file():
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict) and isinstance(cfg.get("plugins"), dict):
+                cfg_plugins = cfg["plugins"]
+    except Exception:
+        cfg_plugins = {}
+    try:
+        for pdir in plugins_dir.iterdir():
+            if not pdir.is_dir():
+                continue
+            if not _is_plugin_enabled(pdir, cfg_plugins):
+                continue
+            if _has_stop_guard_entry(pdir / "hooks.json"):
+                return True
     except Exception:
         return False
     return False
@@ -921,11 +965,21 @@ def _csrf_token() -> str:
 
 
 def _agentapi_bin() -> str | None:
-    found = shutil.which("agentapi")
-    if found:
-        return found
-    names = ("agentapi.exe", "agentapi") if os.name == "nt" else ("agentapi",)
-    for name in names:
+    search_names = (
+        ("agentapi", "agentapi.exe", "agentapi.bat", "agentapi.cmd")
+        if os.name == "nt"
+        else ("agentapi",)
+    )
+    for name in search_names:
+        found = shutil.which(name)
+        if found:
+            return found
+    fallback_names = (
+        ("agentapi.exe", "agentapi.bat", "agentapi.cmd", "agentapi")
+        if os.name == "nt"
+        else ("agentapi",)
+    )
+    for name in fallback_names:
         candidate = APP_DATA_DIR / "bin" / name
         if candidate.is_file() and (os.name == "nt" or os.access(candidate, os.X_OK)):
             return str(candidate)
@@ -1036,20 +1090,41 @@ def fetch_ls_annotations_map(include_archived: bool = False) -> dict[str, dict[s
         return dict(_CONV_LIST_CACHE[cache_key]["by_id"])
 
 
+def _prepare_agentapi_args(exe: str, args: list[str], is_windows: bool | None = None) -> list[str]:
+    """针对 Windows 批处理包装脚本（.bat/.cmd）处理换行与百分号，避免 cmd.exe 截断多行消息或误展开环境变量。"""
+    win = (os.name == "nt") if is_windows is None else is_windows
+    if not win or Path(exe).suffix.lower() not in (".bat", ".cmd"):
+        return list(args)
+    safe_args: list[str] = []
+    for raw in args:
+        s = str(raw)
+        s = s.replace("\r\n", "\n").replace("\r", "\n").replace("\n", " ")
+        s = s.replace("%", "%%")
+        safe_args.append(s)
+    return safe_args
+
+
 def run_agentapi(args: list[str], timeout: float = 20.0) -> tuple[bool, str, str]:
     exe = _agentapi_bin()
     if not exe:
         return False, "", "未找到官方 agentapi 可执行文件"
-    cmd = [exe] + args
+    cmd = [exe] + _prepare_agentapi_args(exe, args)
+    child_env = os.environ.copy()
+    child_env["PYTHONUTF8"] = "1"
+    child_env["PYTHONIOENCODING"] = "utf-8"
+    run_kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+        "shell": False,
+        "env": child_env,
+    }
+    if os.name == "nt":
+        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            shell=False,
-            env=os.environ.copy(),
-        )
+        proc = subprocess.run(cmd, **run_kwargs)
         return proc.returncode == 0, proc.stdout.strip(), proc.stderr.strip()
     except subprocess.TimeoutExpired:
         return False, "", f"agentapi 执行超时（>{int(timeout)}s）"
@@ -3371,6 +3446,10 @@ class BoardHandler(BaseHTTPRequestHandler):
                     "auth_required": _auth_enabled(),
                     "version": SERVER_VERSION,
                     "sidecar_id": SIDECAR_ID,
+                    "platform": sys.platform,
+                    "ls_ready": bool(_ls_address() and _csrf_token()),
+                    "agentapi_ready": bool(_agentapi_bin()),
+                    "stop_hook_ready": _is_stop_hook_configured(),
                 },
             )
             return
@@ -3936,7 +4015,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                     conn = open_ro_db()
                     try:
                         r = conn.execute(
-                            "SELECT status, not_fully_idle, killed FROM conversation_summaries WHERE id = ?",
+                            "SELECT status, not_fully_idle, killed FROM conversation_summaries WHERE conversation_id = ?",
                             (cid,),
                         ).fetchone()
                         if r:
