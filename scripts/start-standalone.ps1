@@ -9,6 +9,8 @@
 [CmdletBinding()]
 param(
     [string]$SidecarId = "agy-remote",
+    [ValidateSet("auto", "sidecar", "cli", "readonly")]
+    [string]$Backend = "auto",
     [switch]$Stop
 )
 
@@ -39,6 +41,7 @@ from pathlib import Path
 sidecar_json = Path(sys.argv[1])
 app_data_dir = Path(sys.argv[2])
 action = sys.argv[3]
+backend_mode = sys.argv[4] if len(sys.argv) > 4 else "auto"
 
 data = json.loads(sidecar_json.read_text(encoding="utf-8"))
 env_map = dict(data.get("env") or {})
@@ -82,6 +85,8 @@ child_env = {
 }
 for k, v in env_map.items():
     child_env[str(k)] = str(v)
+if backend_mode:
+    child_env["BOARD_SEND_BACKEND"] = backend_mode
 child_env["PYTHONUTF8"] = "1"
 child_env["PYTHONIOENCODING"] = "utf-8"
 
@@ -98,11 +103,11 @@ proc = subprocess.Popen(
     creationflags=flags,
 )
 pid_file.write_text(str(proc.pid), encoding="utf-8")
-print(f"Started standalone AGY Remote (PID={proc.pid}) on http://{bind_host}:{bind_port}")
+print(f"Started standalone AGY Remote (PID={proc.pid}, backend={backend_mode}) on http://{bind_host}:{bind_port}")
 print(f"Log file: {log_file}")
-print("Note: Standalone mode provides read-only monitoring/artifacts/notifications unless Antigravity LS env vars are injected.")
+print("Note: When official Antigravity CLI (agy) is installed, backend=auto/cli enables full two-way messaging, image reading, and emergency stop even while screen is locked.")
 '@
 
 $act = if ($Stop) { "stop" } else { "start" }
-$HelperScript | & $py.Source - $sidecarJson $AppDataDir $act
+$HelperScript | & $py.Source - $sidecarJson $AppDataDir $act $Backend
 exit $LASTEXITCODE

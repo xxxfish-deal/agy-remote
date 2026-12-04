@@ -42,6 +42,22 @@ if ($agentapi) {
     Write-Host "[WARN] agentapi  : not found in PATH or $AppDataDir\bin"
 }
 
+$agyCli = $null
+foreach ($n in @("agy", "agy.exe", "agy.cmd")) {
+    $c = Get-Command $n -ErrorAction SilentlyContinue
+    if ($c) { $agyCli = $c.Source; break }
+}
+if (-not $agyCli) {
+    $cand = Join-Path $env:LOCALAPPDATA "agy\bin\agy.exe"
+    if (Test-Path $cand) { $agyCli = $cand }
+}
+if ($agyCli) {
+    $agyVer = (& $agyCli --version 2>$null | Select-Object -First 1)
+    Write-Host ("[OK]   agy CLI   : {0} (v{1})" -f $agyCli, $agyVer)
+} else {
+    Write-Host "[WARN] agy CLI   : not found (install via: irm https://antigravity.google/cli/install.ps1 | iex)"
+}
+
 # 2. Discover active sidecar.json (plugin or standalone)
 $candidates = @(
     (Join-Path $ConfigDir "plugins\$SidecarId\sidecars\$SidecarId\sidecar.json"),

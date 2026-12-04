@@ -399,6 +399,7 @@ class TestWindowsCompatibility(unittest.TestCase):
             cfg_dir = Path(tmp_home) / ".gemini" / "config"
             sc_path = cfg_dir / "plugins" / "agy-remote" / "sidecars" / "agy-remote" / "sidecar.json"
             self.assertTrue(sc_path.is_file())
+            self.assertTrue((sc_path.parent / "cli_backend.py").is_file())
             sc_data = json.loads(sc_path.read_text(encoding="utf-8"))
             self.assertTrue(sc_data.get("has_web_ui"))
             cfg_mid = json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))
@@ -515,6 +516,461 @@ class TestWindowsCompatibility(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+
+def _create_full_summaries_db(db_path: Path, rows: list[tuple]) -> None:
+    import sqlite3
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(db_path))
+    con.execute(
+        """
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT "",
+            preview TEXT NOT NULL DEFAULT "",
+            step_count INTEGER NOT NULL DEFAULT 0,
+            last_modified_time TEXT NOT NULL DEFAULT "",
+            workspace_uris TEXT NOT NULL DEFAULT "[]",
+            status TEXT NOT NULL DEFAULT "",
+            source TEXT NOT NULL DEFAULT "",
+            project_id TEXT NOT NULL DEFAULT "",
+            parent_conversation_id TEXT NOT NULL DEFAULT "",
+            not_fully_idle INTEGER NOT NULL DEFAULT 0,
+            killed INTEGER NOT NULL DEFAULT 0,
+            last_user_input_time TEXT NOT NULL DEFAULT ""
+        )
+        """
+    )
+    con.executemany(
+        "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+    con.commit()
+    con.close()
+
+
+def _make_mock_agy_script(tmp_dir: Path, cli_data_dir: Path, log_file: Path, *, sleep_sec: float = 0.0) -> Path:
+    """生成跨平台 mock `agy` 脚本，输出官方 stream-json NDJSON 并写入真实 CLI transcript/db。"""
+    py_script = tmp_dir / "mock_agy.py"
+    py_script.write_text(
+        f"""
+import json, pathlib, sqlite3, sys, time
+
+argv = sys.argv[1:]
+cli_dir = pathlib.Path({str(cli_data_dir)!r})
+log_path = pathlib.Path({str(log_file)!r})
+
+cid = ""
+prompt = ""
+project_id = "default-cli-project"
+model = ""
+add_dirs = []
+i = 0
+while i < len(argv):
+    a = argv[i]
+    if a == "--conversation" and i + 1 < len(argv):
+        cid = argv[i + 1]; i += 2
+    elif a == "-p" and i + 1 < len(argv):
+        prompt = argv[i + 1]; i += 2
+    elif a == "--project" and i + 1 < len(argv):
+        project_id = argv[i + 1]; i += 2
+    elif a == "--model" and i + 1 < len(argv):
+        model = argv[i + 1]; i += 2
+    elif a == "--add-dir" and i + 1 < len(argv):
+        add_dirs.append(argv[i + 1]); i += 2
+    else:
+        i += 1
+
+if not cid:
+    cid = "11111111-2222-3333-4444-555555555555"
+
+rec = {{"cid": cid, "prompt": prompt, "project_id": project_id, "model": model, "add_dirs": add_dirs, "cwd": str(pathlib.Path.cwd())}}
+with log_path.open("a", encoding="utf-8") as fp:
+    fp.write(json.dumps(rec, ensure_ascii=False) + "\\n")
+
+print(json.dumps({{"event": "init", "conversation_id": cid, "init": {{"cwd": str(pathlib.Path.cwd()), "tools": ["view_file"], "permission_mode": "request-review"}}}}, ensure_ascii=False), flush=True)
+
+sleep_s = {sleep_sec!r}
+if sleep_s > 0:
+    print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": cid, "step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "正在处理中..."}}}}, ensure_ascii=False), flush=True)
+    time.sleep(sleep_s)
+
+# 写入真实 CLI 目录结构（conversations/<cid>.db + brain/<cid>/transcript.jsonl）
+(cli_dir / "conversations").mkdir(parents=True, exist_ok=True)
+(cli_dir / "conversations" / f"{{cid}}.db").write_bytes(b"mock-db")
+tdir = cli_dir / "brain" / cid / ".system_generated" / "logs"
+tdir.mkdir(parents=True, exist_ok=True)
+tpath = tdir / "transcript.jsonl"
+existing_lines = tpath.read_text(encoding="utf-8").splitlines() if tpath.is_file() else []
+base_step = len(existing_lines)
+with tpath.open("a", encoding="utf-8") as tfp:
+    tfp.write(json.dumps({{"step_index": base_step, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-04T10:00:00Z", "content": prompt}}, ensure_ascii=False) + "\\n")
+    tfp.write(json.dumps({{"step_index": base_step + 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-04T10:00:02Z", "model": model or "gemini-4-neon-high", "content": f"收到：{{prompt}}"}}, ensure_ascii=False) + "\\n")
+
+db_path = cli_dir / "conversation_summaries.db"
+con = sqlite3.connect(str(db_path))
+con.execute(\"\"\"
+    CREATE TABLE IF NOT EXISTS conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT "",
+        preview TEXT NOT NULL DEFAULT "",
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time TEXT NOT NULL DEFAULT "",
+        workspace_uris TEXT NOT NULL DEFAULT "[]",
+        status TEXT NOT NULL DEFAULT "",
+        source TEXT NOT NULL DEFAULT "",
+        project_id TEXT NOT NULL DEFAULT "",
+        parent_conversation_id TEXT NOT NULL DEFAULT "",
+        not_fully_idle INTEGER NOT NULL DEFAULT 0,
+        killed INTEGER NOT NULL DEFAULT 0,
+        last_user_input_time TEXT NOT NULL DEFAULT ""
+    )
+\"\"\")
+con.execute(
+    "INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    (cid, "", prompt[:120], base_step + 2, "2026-12-04 10:00:02+00:00", json.dumps([pathlib.Path.cwd().as_uri()]), "CASCADE_RUN_STATUS_IDLE", "cli", project_id, "", 0, 0, "2026-12-04 10:00:00+00:00"),
+)
+con.commit()
+con.close()
+
+print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": cid, "step_index": base_step + 1, "state": "DONE", "step_type": "agent_response", "text_delta": f"收到：{{prompt}}"}}}}, ensure_ascii=False), flush=True)
+print(json.dumps({{"event": "result", "result": {{"conversation_id": cid, "status": "SUCCESS", "response": f"收到：{{prompt}}", "num_turns": 1}}}}, ensure_ascii=False), flush=True)
+""",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        wrapper = tmp_dir / "agy_mock.cmd"
+        wrapper.write_text(f'@echo off\r\n"{sys.executable}" "{py_script}" %*\r\n', encoding="utf-8")
+        return wrapper
+    wrapper = tmp_dir / "agy_mock.sh"
+    wrapper.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_script}" "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+class TestCliBackendAndDualStore(unittest.TestCase):
+    def test_send_backend_auto_routing_and_uri_resolution(self):
+        sys.path.insert(0, str(REPO_ROOT / "server"))
+        import cli_backend
+
+        self.assertEqual(cli_backend.resolve_send_backend("auto", True, True, True), "sidecar")
+        self.assertEqual(cli_backend.resolve_send_backend("auto", False, True, True), "cli")
+        self.assertEqual(cli_backend.resolve_send_backend("auto", False, False, False), "readonly")
+        self.assertEqual(cli_backend.resolve_send_backend("cli", True, True, True), "cli")
+        self.assertEqual(cli_backend.resolve_send_backend("readonly", True, True, True), "readonly")
+
+        p = cli_backend.file_uri_to_local_path("file:///d%3A/APP")
+        self.assertIsNotNone(p)
+        if os.name == "nt":
+            self.assertEqual(str(p).lower(), "d:\\app")
+
+    def test_cli_backend_new_conversation_resume_and_attachments(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ,
+            {"ANTIGRAVITY_LS_ADDRESS": "", "ANTIGRAVITY_CSRF_TOKEN": ""},
+        ):
+            tmp_path = Path(tmp)
+            app_dir = tmp_path / "antigravity"
+            cli_dir = tmp_path / "antigravity-cli"
+            app_dir.mkdir(parents=True, exist_ok=True)
+            cli_dir.mkdir(parents=True, exist_ok=True)
+            log_file = tmp_path / "invocations.jsonl"
+            mock_bin = _make_mock_agy_script(tmp_path, cli_dir, log_file, sleep_sec=0.0)
+
+            desktop_cid = "99999999-8888-7777-6666-555555555555"
+            _create_full_summaries_db(
+                app_dir / "conversation_summaries.db",
+                [
+                    (
+                        desktop_cid,
+                        "桌面原生会话",
+                        "桌面问题",
+                        4,
+                        "2026-12-04 09:00:00+00:00",
+                        "[]",
+                        "CASCADE_RUN_STATUS_IDLE",
+                        "app",
+                        "outside-of-project",
+                        "",
+                        0,
+                        0,
+                        "2026-12-04 08:59:00+00:00",
+                    )
+                ],
+            )
+
+            mod = _load_server_module(
+                {
+                    "ANTIGRAVITY_APP_DATA_DIR": str(app_dir),
+                    "ANTIGRAVITY_CLI_DATA_DIR": str(cli_dir),
+                    "BOARD_SIDECAR_ID": "agy-remote-test",
+                    "BOARD_BIND_HOST": "127.0.0.1",
+                    "BOARD_ACCESS_TOKEN": "",
+                    "BOARD_SEND_BACKEND": "auto",
+                    "BOARD_CLI_BIN": str(mock_bin),
+                    "ANTIGRAVITY_LS_ADDRESS": "",
+                    "ANTIGRAVITY_CSRF_TOKEN": "",
+                }
+            )
+            httpd = mod.BoardHTTPServer(("127.0.0.1", 0), mod.BoardHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                def req(method: str, path: str, body=None, headers=None):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                    try:
+                        conn.request(method, path, body=body, headers=headers or {})
+                        r = conn.getresponse()
+                        return r.status, json.loads(r.read().decode("utf-8"))
+                    finally:
+                        conn.close()
+
+                # 1. /api/health 与 /api/auth/me 应识别为 cli 后端且开放发送/急停能力
+                st, health = req("GET", "/api/health")
+                self.assertEqual(st, 200)
+                self.assertEqual(health["send_backend"], "cli")
+                self.assertTrue(health["cli_ready"])
+
+                st, me = req("GET", "/api/auth/me")
+                self.assertEqual(st, 200)
+                self.assertTrue(me["capabilities"]["can_send_message"])
+                self.assertTrue(me["capabilities"]["can_create_conversation"])
+                self.assertTrue(me["capabilities"]["can_stop"])
+
+                # 2. 上传图片并通过 CLI 新建会话（验证 --add-dir 传入上传目录）
+                st, up = req(
+                    "POST",
+                    "/api/uploads?conversation_id=drafts",
+                    body=b"\x89PNG\r\n\x1a\nfake-png",
+                    headers={"Content-Type": "image/png", "X-Filename": "phone_photo.png"},
+                )
+                self.assertEqual(st, 200, up)
+                att_id = up["attachment"]["id"]
+
+                st, created = req(
+                    "POST",
+                    "/api/conversations",
+                    body=json.dumps(
+                        {
+                            "prompt": "帮我看看这张手机截图",
+                            "model": "gemini-4-neon-high",
+                            "attachments": [{"id": att_id, "name": "phone_photo.png"}],
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(st, 200, created)
+                self.assertEqual(created["method"], "agy cli")
+                new_cid = created["conversation_id"]
+                self.assertEqual(new_cid, "11111111-2222-3333-4444-555555555555")
+
+                # 等待 mock 子进程落盘完成
+                deadline = time.time() + 5.0
+                while mod._CLI_BACKEND.is_running(new_cid) and time.time() < deadline:
+                    time.sleep(0.05)
+
+                st, detail = req("GET", f"/api/conversations/{new_cid}")
+                self.assertEqual(st, 200, detail)
+                self.assertEqual(detail["meta"]["source"], "cli")
+                self.assertGreaterEqual(len(detail["items"]), 2)
+
+                # 3. 同一 CLI 会话连续追问
+                st, sent = req(
+                    "POST",
+                    f"/api/conversations/{new_cid}/messages",
+                    body=json.dumps({"content": "继续追问第二句"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(st, 200, sent)
+                self.assertEqual(sent["method"], "agy cli")
+
+                deadline = time.time() + 5.0
+                while mod._CLI_BACKEND.is_running(new_cid) and time.time() < deadline:
+                    time.sleep(0.05)
+
+                invocations = [
+                    json.loads(line)
+                    for line in log_file.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual(len(invocations), 2)
+                self.assertIn(str(mod.UPLOADS_DIR), invocations[0]["add_dirs"])
+                self.assertEqual(invocations[0]["model"], "gemini-4-neon-high")
+                self.assertEqual(invocations[1]["cid"], new_cid)
+                self.assertIn("继续追问第二句", invocations[1]["prompt"])
+
+                # 4. 在 CLI 后端下向桌面原生会话发送消息应返回清晰 409 引导
+                st, err_resp = req(
+                    "POST",
+                    f"/api/conversations/{desktop_cid}/messages",
+                    body=json.dumps({"content": "尝试发往桌面会话"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(st, 409, err_resp)
+                self.assertIn("新建会话", err_resp["error"])
+            finally:
+                mod._CLI_BACKEND.shutdown_all()
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_cli_backend_emergency_stop_terminates_process(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            app_dir = tmp_path / "antigravity"
+            cli_dir = tmp_path / "antigravity-cli"
+            app_dir.mkdir(parents=True, exist_ok=True)
+            cli_dir.mkdir(parents=True, exist_ok=True)
+            log_file = tmp_path / "invocations.jsonl"
+            mock_bin = _make_mock_agy_script(tmp_path, cli_dir, log_file, sleep_sec=15.0)
+
+            mod = _load_server_module(
+                {
+                    "ANTIGRAVITY_APP_DATA_DIR": str(app_dir),
+                    "ANTIGRAVITY_CLI_DATA_DIR": str(cli_dir),
+                    "BOARD_SIDECAR_ID": "agy-remote-test",
+                    "BOARD_BIND_HOST": "127.0.0.1",
+                    "BOARD_ACCESS_TOKEN": "",
+                    "BOARD_SEND_BACKEND": "cli",
+                    "BOARD_CLI_BIN": str(mock_bin),
+                }
+            )
+            httpd = mod.BoardHTTPServer(("127.0.0.1", 0), mod.BoardHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.request(
+                    "POST",
+                    "/api/conversations",
+                    body=json.dumps({"prompt": "执行长耗时任务"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                r = conn.getresponse()
+                created = json.loads(r.read().decode("utf-8"))
+                conn.close()
+                self.assertEqual(r.status, 200, created)
+                cid = created["conversation_id"]
+                self.assertTrue(mod._CLI_BACKEND.is_running(cid))
+
+                # 发起远程急停应立即终止 CLI 子进程
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.request(
+                    "POST",
+                    f"/api/conversations/{cid}/stop",
+                    body=json.dumps({"message": "立即停止"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                r = conn.getresponse()
+                stopped = json.loads(r.read().decode("utf-8"))
+                conn.close()
+                self.assertEqual(r.status, 200, stopped)
+                self.assertTrue(stopped.get("stopped_cli_process"))
+                self.assertFalse(mod._CLI_BACKEND.is_running(cid))
+            finally:
+                mod._CLI_BACKEND.shutdown_all()
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_dual_store_merges_desktop_and_cli_conversations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            app_dir = tmp_path / "antigravity"
+            cli_dir = tmp_path / "antigravity-cli"
+            desktop_cid = "aaaaaaaa-1111-2222-3333-444444444444"
+            cli_cid = "bbbbbbbb-1111-2222-3333-444444444444"
+
+            # 桌面 DB 只有 desktop_cid；CLI DB 同时缓存了镜像 desktop_cid 与原生 cli_cid
+            _create_full_summaries_db(
+                app_dir / "conversation_summaries.db",
+                [
+                    (
+                        desktop_cid,
+                        "桌面会话标题",
+                        "桌面预览",
+                        10,
+                        "2026-12-04 08:00:00+00:00",
+                        "[]",
+                        "CASCADE_RUN_STATUS_IDLE",
+                        "app",
+                        "outside-of-project",
+                        "",
+                        0,
+                        0,
+                        "2026-12-04 07:59:00+00:00",
+                    )
+                ],
+            )
+            _create_full_summaries_db(
+                cli_dir / "conversation_summaries.db",
+                [
+                    (
+                        desktop_cid,
+                        "旧镜像标题",
+                        "旧预览",
+                        2,
+                        "2026-12-04 07:00:00+00:00",
+                        "[]",
+                        "",
+                        "",
+                        "outside-of-project",
+                        "",
+                        0,
+                        0,
+                        "",
+                    ),
+                    (
+                        cli_cid,
+                        "CLI 手机会话",
+                        "CLI 预览",
+                        4,
+                        "2026-12-04 10:30:00+00:00",
+                        "[]",
+                        "CASCADE_RUN_STATUS_IDLE",
+                        "",
+                        "default-cli-project",
+                        "",
+                        0,
+                        0,
+                        "2026-12-04 10:29:00+00:00",
+                    ),
+                ],
+            )
+            (cli_dir / "conversations").mkdir(parents=True, exist_ok=True)
+            (cli_dir / "conversations" / f"{cli_cid}.db").write_bytes(b"cli")
+            cli_brain = cli_dir / "brain" / cli_cid
+            cli_brain.mkdir(parents=True, exist_ok=True)
+            (cli_brain / "plan.md").write_text("# CLI Artifact", encoding="utf-8")
+
+            desk_brain = app_dir / "brain" / desktop_cid
+            desk_brain.mkdir(parents=True, exist_ok=True)
+            (desk_brain / "notes.md").write_text("# Desktop Artifact", encoding="utf-8")
+
+            mod = _load_server_module(
+                {
+                    "ANTIGRAVITY_APP_DATA_DIR": str(app_dir),
+                    "ANTIGRAVITY_CLI_DATA_DIR": str(cli_dir),
+                    "BOARD_SIDECAR_ID": "agy-remote-test",
+                    "BOARD_BIND_HOST": "127.0.0.1",
+                    "BOARD_ACCESS_TOKEN": "",
+                }
+            )
+            data = mod.list_projects_and_conversations()
+            ids = [c["id"] for c in data["conversations"]]
+            # 去重后两条都在，且桌面原生会话保留桌面标题，CLI 会话标记为 cli
+            self.assertEqual(len(ids), 2)
+            by_id = {c["id"]: c for c in data["conversations"]}
+            self.assertEqual(by_id[desktop_cid]["title"], "桌面会话标题")
+            self.assertEqual(by_id[cli_cid]["title"], "CLI 手机会话")
+            self.assertEqual(by_id[cli_cid]["source"], "cli")
+
+            # Artifact 定位同时兼容桌面与 CLI brain 目录
+            self.assertEqual([a["name"] for a in mod.list_artifacts(cli_cid)], ["plan.md"])
+            self.assertEqual([a["name"] for a in mod.list_artifacts(desktop_cid)], ["notes.md"])
 
 
 if __name__ == "__main__":

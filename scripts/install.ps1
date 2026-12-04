@@ -283,6 +283,9 @@ else:
 
 print(f"[3/5] Installing {mode} files to {sidecar_dir} ...")
 shutil.copy2(repo_dir / "server" / "server.py", sidecar_dir / "server.py")
+cli_backend_src = repo_dir / "server" / "cli_backend.py"
+if cli_backend_src.is_file():
+    shutil.copy2(cli_backend_src, sidecar_dir / "cli_backend.py")
 web_dest = sidecar_dir / "web"
 if web_dest.exists():
     shutil.rmtree(web_dest)
@@ -294,6 +297,7 @@ env["BOARD_BIND_HOST"] = bind_host
 env["BOARD_PORT"] = str(port_s)
 env["BOARD_ALLOW_ALL_INTERFACES"] = allow_all
 env["BOARD_ACCESS_TOKEN"] = token
+env.setdefault("BOARD_SEND_BACKEND", "auto")
 env["PYTHONUNBUFFERED"] = "1"
 sidecar_data["env"] = env
 

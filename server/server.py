@@ -35,19 +35,37 @@ from typing import Any
 # Paths & Runtime Configuration
 # ---------------------------------------------------------------------------
 
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 BASE_DIR = Path(__file__).resolve().parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from cli_backend import (  # noqa: E402
+    CliBackend,
+    extract_workspace_path_from_project_json,
+    resolve_project_cwd,
+    resolve_send_backend,
+)
+
 WEB_DIR = BASE_DIR / "web"
 HOME_DIR = Path.home()
 GEMINI_DIR = HOME_DIR / ".gemini"
 APP_DATA_DIR = Path(
     os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or (GEMINI_DIR / "antigravity")
 )
+CLI_DATA_DIR = Path(
+    os.environ.get("ANTIGRAVITY_CLI_DATA_DIR") or (GEMINI_DIR / "antigravity-cli")
+)
 CONFIG_DIR = GEMINI_DIR / "config"
 PROJECTS_DIR = CONFIG_DIR / "projects"
 HOOKS_CONFIG_PATH = CONFIG_DIR / "hooks.json"
 DB_PATH = APP_DATA_DIR / "conversation_summaries.db"
 BRAIN_DIR = APP_DATA_DIR / "brain"
+CLI_DB_PATH = CLI_DATA_DIR / "conversation_summaries.db"
+CLI_BRAIN_DIR = CLI_DATA_DIR / "brain"
+SEND_BACKEND_MODE = os.environ.get("BOARD_SEND_BACKEND", "auto").strip().lower() or "auto"
+CLI_CUSTOM_BIN = os.environ.get("BOARD_CLI_BIN", "").strip()
+CLI_EXEC_MODE = os.environ.get("BOARD_CLI_MODE", "").strip()
 SIDECAR_ID = os.environ.get("BOARD_SIDECAR_ID", "agy-remote").strip() or "agy-remote"
 DATA_DIR = APP_DATA_DIR / "sidecar_data" / SIDECAR_ID / "data"
 READ_STATE_PATH = DATA_DIR / "read_state.json"
@@ -168,6 +186,28 @@ def _bump_board_state_version() -> None:
     _BOARD_STATE_VERSION += 1
 
 
+def _brain_dir_for(cid: str) -> Path:
+    """定位指定会话的 brain 目录，兼容桌面端 (~/.gemini/antigravity/brain) 与 CLI (~/.gemini/antigravity-cli/brain)。"""
+    desktop_dir = BRAIN_DIR / cid
+    cli_dir = CLI_BRAIN_DIR / cid
+    cli_exists = cli_dir.is_dir()
+    desktop_exists = desktop_dir.is_dir()
+    if cli_exists and not desktop_exists:
+        return cli_dir
+    if desktop_exists and not cli_exists:
+        return desktop_dir
+    if cli_exists and desktop_exists:
+        cli_tp = cli_dir / ".system_generated" / "logs" / "transcript.jsonl"
+        desk_tp = desktop_dir / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            cli_mt = cli_tp.stat().st_mtime_ns if cli_tp.is_file() else 0
+            desk_mt = desk_tp.stat().st_mtime_ns if desk_tp.is_file() else 0
+            return cli_dir if cli_mt >= desk_mt else desktop_dir
+        except OSError:
+            return cli_dir
+    return desktop_dir
+
+
 def _compact_single_line(text: str, limit: int = 90) -> str:
     if not text:
         return ""
@@ -264,7 +304,7 @@ def _get_transcript_activity(cid: str) -> dict[str, Any]:
         "last_reply_is_handoff_summary": False,
         "last_turn_prompt_kind": "",
     }
-    tp = BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    tp = _brain_dir_for(cid) / ".system_generated" / "logs" / "transcript.jsonl"
     try:
         st = tp.stat()
     except OSError:
@@ -834,30 +874,33 @@ def _write_stop_flag(cid: str, message: str = "") -> dict[str, Any]:
 
 
 def _get_running_subagent_ids(cid: str) -> list[str]:
-    if not DB_PATH.exists():
-        return []
     out: list[str] = []
-    try:
-        conn = open_ro_db()
+    seen: set[str] = set()
+    for db_file in (DB_PATH, CLI_DB_PATH):
+        if not db_file.exists():
+            continue
         try:
-            rows = conn.execute(
-                """
-                SELECT id, status, not_fully_idle, killed
-                FROM conversation_summaries
-                WHERE parent_conversation_id = ?
-                """,
-                (cid,),
-            ).fetchall()
-        finally:
-            conn.close()
-        for r in rows:
-            sa_status, _ = _normalize_status(
-                r[1] or "", "", not_fully_idle=r[2] or 0, killed=r[3] or 0
-            )
-            if sa_status == "running" and UUID_RE.match(r[0] or ""):
-                out.append(r[0])
-    except Exception:
-        pass
+            conn = open_ro_db_at(db_file)
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT conversation_id, status, not_fully_idle, killed
+                    FROM conversation_summaries
+                    WHERE parent_conversation_id = ?
+                    """,
+                    (cid,),
+                ).fetchall()
+            finally:
+                conn.close()
+            for r in rows:
+                sa_status, _ = _normalize_status(
+                    r[1] or "", "", not_fully_idle=r[2] or 0, killed=r[3] or 0
+                )
+                if sa_status == "running" and UUID_RE.match(r[0] or "") and r[0] not in seen:
+                    seen.add(r[0])
+                    out.append(r[0])
+        except Exception:
+            pass
     return out
 
 
@@ -1136,8 +1179,180 @@ def run_agentapi(args: list[str], timeout: float = 20.0) -> tuple[bool, str, str
 # Read-only Local Data Layer (SQLite + Projects + transcript.jsonl + Artifacts)
 # ---------------------------------------------------------------------------
 
+def _on_cli_state_change() -> None:
+    _bump_board_state_version()
+    _WATCHER_WAKE.set()
+
+
+_CLI_BACKEND = CliBackend(
+    cli_data_dir=CLI_DATA_DIR,
+    custom_bin=CLI_CUSTOM_BIN,
+    cli_mode=CLI_EXEC_MODE,
+    on_state_change=_on_cli_state_change,
+    log_fn=log,
+)
+
+
+def _effective_send_backend() -> str:
+    return resolve_send_backend(
+        SEND_BACKEND_MODE,
+        ls_ready=bool(_ls_address() and _csrf_token()),
+        agentapi_ready=bool(_agentapi_bin()),
+        cli_ready=bool(_CLI_BACKEND.cli_bin),
+    )
+
+
+def open_ro_db_at(path: Path) -> sqlite3.Connection:
+    return sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.5)
+
+
 def open_ro_db() -> sqlite3.Connection:
-    return sqlite3.connect(f"{DB_PATH.resolve().as_uri()}?mode=ro", uri=True, timeout=2.5)
+    return open_ro_db_at(DB_PATH)
+
+
+def _query_merged_conversation_rows(limit: int = 600) -> list[tuple[Any, ...]]:
+    """合并读取桌面端与 Antigravity CLI 双 SQLite 数据源，并叠加正在启动中的 CLI 会话。"""
+    merged: dict[str, tuple[int, tuple[Any, ...]]] = {}
+    sql = """
+        SELECT conversation_id, title, preview, step_count, last_modified_time,
+               workspace_uris, status, source, project_id, parent_conversation_id,
+               not_fully_idle, killed, last_user_input_time
+        FROM conversation_summaries
+        WHERE last_modified_time NOT LIKE '0001-%'
+        ORDER BY last_modified_time DESC
+        LIMIT ?
+    """
+    for store_kind, db_file in (("desktop", DB_PATH), ("cli", CLI_DB_PATH)):
+        if not db_file.exists():
+            continue
+        store_rows: list[tuple[Any, ...]] = []
+        for attempt in range(2):
+            try:
+                con = open_ro_db_at(db_file)
+                try:
+                    store_rows = con.execute(sql, (limit,)).fetchall()
+                finally:
+                    con.close()
+                break
+            except sqlite3.OperationalError:
+                if attempt == 1:
+                    if store_kind == "desktop" and not CLI_DB_PATH.exists():
+                        raise
+                    store_rows = []
+                else:
+                    time.sleep(0.1)
+
+        for r in store_rows:
+            cid = str(r[0] or "")
+            if not cid:
+                continue
+            is_cli_native = _CLI_BACKEND.is_cli_conversation(cid)
+            # 原生归属库优先级最高：CLI 会话优先取 CLI 库，桌面会话优先取桌面库
+            priority = 2 if ((store_kind == "cli") == is_cli_native) else 1
+            row_tuple = list(r)
+            if is_cli_native and not (row_tuple[7] or "").strip():
+                row_tuple[7] = "cli"
+            norm_row = tuple(row_tuple)
+            prev = merged.get(cid)
+            if prev is None:
+                merged[cid] = (priority, norm_row)
+            else:
+                prev_pri, prev_row = prev
+                if priority > prev_pri or (
+                    priority == prev_pri
+                    and (
+                        str(norm_row[4] or "") > str(prev_row[4] or "")
+                        or int(norm_row[3] or 0) > int(prev_row[3] or 0)
+                    )
+                ):
+                    merged[cid] = (priority, norm_row)
+
+    # 叠加尚未刷盘到 SQLite 的新建活跃 CLI 会话，确保移动端秒级可见
+    for cid, st in _CLI_BACKEND.list_active_runs().items():
+        if cid in merged:
+            continue
+        merged[cid] = (
+            3,
+            (
+                cid,
+                st.get("title") or "",
+                st.get("preview") or "",
+                int(st.get("last_step") or 0),
+                st.get("started_iso") or "",
+                json.dumps([Path(st["cwd"]).as_uri()]) if st.get("cwd") else "[]",
+                "CASCADE_RUN_STATUS_RUNNING",
+                "cli",
+                st.get("project_id") or "default-cli-project",
+                "",
+                0,
+                0,
+                st.get("started_iso") or "",
+            ),
+        )
+
+    out = [item[1] for item in merged.values()]
+    out.sort(key=lambda r: str(r[4] or ""), reverse=True)
+    return out[:limit]
+
+
+def _query_single_conversation_row(cid: str) -> tuple[Any, ...] | None:
+    """按归属库优先顺序读取单条会话摘要记录。"""
+    order = (CLI_DB_PATH, DB_PATH) if _CLI_BACKEND.is_cli_conversation(cid) else (DB_PATH, CLI_DB_PATH)
+    for db_file in order:
+        if not db_file.exists():
+            continue
+        try:
+            con = open_ro_db_at(db_file)
+            try:
+                r = con.execute(
+                    """
+                    SELECT conversation_id, title, preview, step_count, last_modified_time,
+                           workspace_uris, status, source, project_id, parent_conversation_id,
+                           last_user_input_time, not_fully_idle, killed
+                    FROM conversation_summaries
+                    WHERE conversation_id = ?
+                    """,
+                    (cid,),
+                ).fetchone()
+            finally:
+                con.close()
+            if r:
+                return r
+        except Exception:
+            continue
+    return None
+
+
+def _query_subagent_rows(cid: str, limit: int = 30) -> list[tuple[Any, ...]]:
+    merged: dict[str, tuple[Any, ...]] = {}
+    order = (CLI_DB_PATH, DB_PATH) if _CLI_BACKEND.is_cli_conversation(cid) else (DB_PATH, CLI_DB_PATH)
+    for db_file in order:
+        if not db_file.exists():
+            continue
+        try:
+            con = open_ro_db_at(db_file)
+            try:
+                rows = con.execute(
+                    """
+                    SELECT conversation_id, title, preview, status, step_count, last_modified_time,
+                           not_fully_idle, killed
+                    FROM conversation_summaries
+                    WHERE parent_conversation_id = ?
+                    ORDER BY last_modified_time DESC
+                    LIMIT ?
+                    """,
+                    (cid, limit),
+                ).fetchall()
+            finally:
+                con.close()
+            for sr in rows:
+                if sr[0] and sr[0] not in merged:
+                    merged[sr[0]] = sr
+        except Exception:
+            continue
+    out = list(merged.values())
+    out.sort(key=lambda r: str(r[5] or ""), reverse=True)
+    return out[:limit]
 
 
 def load_projects_map() -> dict[str, dict[str, Any]]:
@@ -1151,6 +1366,7 @@ def load_projects_map() -> dict[str, dict[str, Any]]:
             projects[pid] = {
                 "id": pid,
                 "name": d.get("name") or pid,
+                "workspace_path": extract_workspace_path_from_project_json(d),
                 "is_sidecar": bool(d.get("sidecar")),
                 "is_cli": pid == "default-cli-project",
                 "is_outside": pid == "outside-of-project",
@@ -1190,30 +1406,8 @@ def list_projects_and_conversations(
     ls_map = fetch_ls_annotations_map(include_archived=include_archived)
     rstate = _load_read_state()
 
-    rows: list[tuple[Any, ...]] = []
+    rows: list[tuple[Any, ...]] = _query_merged_conversation_rows(limit=600)
     sub_counts: dict[str, dict[str, int]] = {}
-    if DB_PATH.exists():
-        for attempt in range(2):
-            try:
-                con = open_ro_db()
-                cur = con.cursor()
-                rows = cur.execute(
-                    """
-                    SELECT conversation_id, title, preview, step_count, last_modified_time,
-                           workspace_uris, status, source, project_id, parent_conversation_id,
-                           not_fully_idle, killed, last_user_input_time
-                    FROM conversation_summaries
-                    WHERE last_modified_time NOT LIKE '0001-%'
-                    ORDER BY last_modified_time DESC
-                    LIMIT 600
-                    """
-                ).fetchall()
-                con.close()
-                break
-            except sqlite3.OperationalError:
-                if attempt == 1:
-                    raise
-                time.sleep(0.1)
 
     for r in rows:
         parent_id = r[9] or ""
@@ -1284,6 +1478,8 @@ def list_projects_and_conversations(
         eff_status, status_detail = _apply_recent_send_bridge(
             cid, eff_status, status_detail, activity
         )
+        if _CLI_BACKEND.is_running(cid):
+            eff_status, status_detail = "running", "cli_running"
 
         pid = pid or "outside-of-project"
         pinfo = projects_map.get(pid) or {
@@ -1437,7 +1633,7 @@ def _context_limit_for_model(model: str) -> int:
 def _parse_transcript_items(
     cid: str,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
-    tpath = BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    tpath = _brain_dir_for(cid) / ".system_generated" / "logs" / "transcript.jsonl"
     empty_stats: dict[str, Any] = {
         "model": "",
         "context_tokens": 0,
@@ -1849,7 +2045,7 @@ def _parse_transcript_items(
 
 
 def list_artifacts(cid: str) -> list[dict[str, Any]]:
-    cdir = BRAIN_DIR / cid
+    cdir = _brain_dir_for(cid)
     if not cdir.exists() or not cdir.is_dir():
         return []
     out = []
@@ -1873,64 +2069,40 @@ def get_conversation_detail(
     mark_read: bool = False,
 ) -> dict[str, Any] | None:
     projects_map = load_projects_map()
-    row = None
+    row = _query_single_conversation_row(cid)
     subagents: list[dict[str, Any]] = []
-    if DB_PATH.exists():
-        con = open_ro_db()
-        cur = con.cursor()
-        row = cur.execute(
-            """
-            SELECT conversation_id, title, preview, step_count, last_modified_time,
-                   workspace_uris, status, source, project_id, parent_conversation_id,
-                   last_user_input_time, not_fully_idle, killed
-            FROM conversation_summaries
-            WHERE conversation_id = ?
-            """,
-            (cid,),
-        ).fetchone()
-        sub_rows = cur.execute(
-            """
-            SELECT conversation_id, title, preview, status, step_count, last_modified_time,
-                   not_fully_idle, killed
-            FROM conversation_summaries
-            WHERE parent_conversation_id = ?
-            ORDER BY last_modified_time DESC
-            LIMIT 30
-            """,
-            (cid,),
-        ).fetchall()
-        con.close()
-        for idx_sr, sr in enumerate(sub_rows):
-            sa_status, sa_detail = _normalize_status(
-                sr[3] or "", not_fully_idle=sr[6] or 0, killed=sr[7] or 0
-            )
-            sa_act = (
-                _get_transcript_activity(sr[0])
-                if (sa_status == "running" or idx_sr < 8)
-                else None
-            )
-            sa_step = max(int(sr[4] or 0), int((sa_act or {}).get("last_step") or 0))
-            sa_last_reply = (
-                (sa_act or {}).get("last_reply_at")
-                or (sa_act or {}).get("last_event_at")
-                or (sr[5] or "")
-            )
-            subagents.append(
-                {
-                    "id": sr[0],
-                    "title": (sr[1] or sr[2] or f"子代理 {sr[0][:8]}").strip(),
-                    "status": sa_status,
-                    "status_detail": sa_detail,
-                    "step_count": sa_step,
-                    "last_modified_time": sr[5] or "",
-                    "last_reply_time": sa_last_reply,
-                    "last_tool": (sa_act or {}).get("last_tool") or "",
-                    "last_summary": (sa_act or {}).get("last_summary") or "",
-                    "has_error": bool((sa_act or {}).get("has_recent_error")),
-                    "last_error": (sa_act or {}).get("last_error") or "",
-                    "waiting_input": bool((sa_act or {}).get("waiting_input")),
-                }
-            )
+    sub_rows = _query_subagent_rows(cid, limit=30)
+    for idx_sr, sr in enumerate(sub_rows):
+        sa_status, sa_detail = _normalize_status(
+            sr[3] or "", not_fully_idle=sr[6] or 0, killed=sr[7] or 0
+        )
+        sa_act = (
+            _get_transcript_activity(sr[0])
+            if (sa_status == "running" or idx_sr < 8)
+            else None
+        )
+        sa_step = max(int(sr[4] or 0), int((sa_act or {}).get("last_step") or 0))
+        sa_last_reply = (
+            (sa_act or {}).get("last_reply_at")
+            or (sa_act or {}).get("last_event_at")
+            or (sr[5] or "")
+        )
+        subagents.append(
+            {
+                "id": sr[0],
+                "title": (sr[1] or sr[2] or f"子代理 {sr[0][:8]}").strip(),
+                "status": sa_status,
+                "status_detail": sa_detail,
+                "step_count": sa_step,
+                "last_modified_time": sr[5] or "",
+                "last_reply_time": sa_last_reply,
+                "last_tool": (sa_act or {}).get("last_tool") or "",
+                "last_summary": (sa_act or {}).get("last_summary") or "",
+                "has_error": bool((sa_act or {}).get("has_recent_error")),
+                "last_error": (sa_act or {}).get("last_error") or "",
+                "waiting_input": bool((sa_act or {}).get("waiting_input")),
+            }
+        )
 
     ls_data, _ = call_conversation_service(
         "GetConversation", {"conversationId": cid}, timeout=2.0
@@ -1942,11 +2114,17 @@ def get_conversation_detail(
     ann = ls_conv.get("annotations") or {}
     ls_state_obj = ls_conv.get("state") or {}
     ls_meta_obj = ls_conv.get("metadata") or {}
+    cli_run = _CLI_BACKEND.get_run_state(cid)
 
-    if not row and not ls_conv and not (BRAIN_DIR / cid).exists():
+    if not row and not ls_conv and not _brain_dir_for(cid).exists() and not cli_run:
         return None
 
-    pid = (row[8] if row else None) or ls_meta_obj.get("projectId") or "outside-of-project"
+    pid = (
+        (row[8] if row else None)
+        or ls_meta_obj.get("projectId")
+        or (cli_run.get("project_id") if cli_run else None)
+        or "outside-of-project"
+    )
     pinfo = projects_map.get(pid) or {"id": pid, "name": pid[:12]}
     db_title = row[1] if row else ""
     db_preview = row[2] if row else ""
@@ -1955,6 +2133,7 @@ def get_conversation_detail(
         or db_title
         or ls_state_obj.get("summary")
         or db_preview
+        or (cli_run.get("title") if cli_run else "")
         or f"会话 {cid[:8]}"
     ).strip()
 
@@ -1970,10 +2149,21 @@ def get_conversation_detail(
     eff_status, status_detail = _apply_recent_send_bridge(
         cid, eff_status, status_detail, activity
     )
+    if _CLI_BACKEND.is_running(cid):
+        eff_status, status_detail = "running", "cli_running"
 
-    last_mod_eff = ls_state_obj.get("updateTime") or (row[4] if row else "") or ""
+    last_mod_eff = (
+        ls_state_obj.get("updateTime")
+        or (row[4] if row else "")
+        or (cli_run.get("started_iso") if cli_run else "")
+        or ""
+    )
     last_reply_time = activity["last_reply_at"] or activity["last_event_at"] or last_mod_eff
-    eff_step_count = max((row[3] if row else 0) or 0, int(activity["last_step"] or 0))
+    eff_step_count = max(
+        (row[3] if row else 0) or 0,
+        int(activity["last_step"] or 0),
+        int((cli_run or {}).get("last_step") or 0),
+    )
     if mark_read:
         _mark_conversation_read(cid, last_mod_eff, eff_step_count, activity=activity)
     rstate = _load_read_state()
@@ -1988,6 +2178,56 @@ def get_conversation_detail(
     )
 
     all_items, tmeta, context_stats = _parse_transcript_items(cid)
+    # 若 CLI 子进程正在流式输出且尚未落盘到 transcript.jsonl，追加实时流式气泡供移动端围观
+    if _CLI_BACKEND.is_running(cid) and cli_run:
+        if not all_items and cli_run.get("preview"):
+            all_items.append(
+                {
+                    "kind": "user",
+                    "step_index": 0,
+                    "content": str(cli_run.get("preview") or ""),
+                    "created_at": str(cli_run.get("started_iso") or ""),
+                    "source": "mobile_board",
+                    "media_count": 0,
+                }
+            )
+        stream_txt = str(cli_run.get("stream_text") or "").strip()
+        if stream_txt:
+            last_asst = all_items[-1] if (all_items and all_items[-1].get("kind") == "assistant") else None
+            if not last_asst or stream_txt not in str(last_asst.get("content") or ""):
+                all_items.append(
+                    {
+                        "kind": "assistant",
+                        "step_index": max(eff_step_count, int(cli_run.get("last_step") or 0)),
+                        "content": stream_txt,
+                        "thinking": "",
+                        "tool_calls": (
+                            [{"name": str(cli_run["last_tool"]), "args": ""}]
+                            if cli_run.get("last_tool")
+                            else []
+                        ),
+                        "tool_results": [],
+                        "ask_questions": [],
+                        "model": context_stats.get("model") or "",
+                        "input_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "context_tokens": 0,
+                        "output_tokens": 0,
+                        "created_at": str(cli_run.get("started_iso") or ""),
+                        "status": "ACTIVE",
+                    }
+                )
+    elif cli_run and cli_run.get("status") == "error" and cli_run.get("last_error"):
+        if not activity.get("has_recent_error"):
+            all_items.append(
+                {
+                    "kind": "error",
+                    "step_index": eff_step_count + 1,
+                    "content": _truncate(str(cli_run.get("last_error") or ""), 2000),
+                    "created_at": str(cli_run.get("started_iso") or ""),
+                }
+            )
+
     total = len(all_items)
     end_idx = total if before_index is None else max(0, min(before_index, total))
     start_idx = max(0, end_idx - max(1, min(limit, 120)))
@@ -2009,18 +2249,24 @@ def get_conversation_detail(
     else:
         stop_pending = _is_stop_pending(cid)
 
+    conv_source = "cli" if _CLI_BACKEND.is_cli_conversation(cid) else ((row[7] if row else "") or "app")
     return {
         "meta": {
             "id": cid,
             "title": display_title,
             "project_id": pid,
             "project_name": pinfo["name"],
+            "source": conv_source,
+            "send_backend": _effective_send_backend(),
             "status": eff_status,
             "status_detail": status_detail,
             "stop_pending": stop_pending,
             "waiting_input": eff_waiting,
             "pending_question_preview": str(activity.get("pending_question_preview") or ""),
-            "has_recent_error": bool(activity.get("has_recent_error")),
+            "has_recent_error": bool(
+                activity.get("has_recent_error")
+                or (cli_run and cli_run.get("status") == "error")
+            ),
             "watched": _is_cid_watched(cid),
             "unread": is_unread,
             "step_count": eff_step_count,
@@ -2097,7 +2343,7 @@ def _suggest_handoff_title(old_title: str) -> str:
 
 
 def _read_transcript_baseline(cid: str) -> tuple[int, int]:
-    tpath = BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    tpath = _brain_dir_for(cid) / ".system_generated" / "logs" / "transcript.jsonl"
     if not tpath.exists():
         return 0, -1
     lines = tpath.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -2115,28 +2361,15 @@ def _read_transcript_baseline(cid: str) -> tuple[int, int]:
 
 
 def _is_conversation_idle_now(cid: str) -> bool:
+    if _CLI_BACKEND.is_running(cid):
+        return False
     db_status = ""
     not_fully_idle = 0
     killed = 0
-    has_running_sub = False
-    if DB_PATH.exists():
-        try:
-            con = open_ro_db()
-            cur = con.cursor()
-            r = cur.execute(
-                "SELECT status, not_fully_idle, killed FROM conversation_summaries WHERE conversation_id = ?",
-                (cid,),
-            ).fetchone()
-            if r:
-                db_status, not_fully_idle, killed = r[0] or "", r[1] or 0, r[2] or 0
-            sr = cur.execute(
-                "SELECT COUNT(1) FROM conversation_summaries WHERE parent_conversation_id = ? AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR (not_fully_idle != 0 AND killed = 0))",
-                (cid,),
-            ).fetchone()
-            has_running_sub = bool(sr and sr[0] > 0)
-            con.close()
-        except Exception:
-            pass
+    has_running_sub = bool(_get_running_subagent_ids(cid))
+    r = _query_single_conversation_row(cid)
+    if r:
+        db_status, not_fully_idle, killed = r[6] or "", r[11] or 0, r[12] or 0
     ls_data, _ = call_conversation_service("GetConversation", {"conversationId": cid}, timeout=2.0)
     ls_conv = (
         (ls_data or {}).get("conversation")
@@ -2203,7 +2436,7 @@ def _run_handoff_job(job_id: str) -> None:
             return
 
         # Phase 1: Wait for source conversation to emit summary and become idle
-        tpath = BRAIN_DIR / source_cid / ".system_generated" / "logs" / "transcript.jsonl"
+        tpath = _brain_dir_for(source_cid) / ".system_generated" / "logs" / "transcript.jsonl"
         deadline = time.time() + 120.0
         time.sleep(1.5)
 
@@ -2307,12 +2540,13 @@ def _run_handoff_job(job_id: str) -> None:
             message="正在创建同项目新会话…",
         )
         arts = list_artifacts(source_cid)[:12]
+        src_bdir = _brain_dir_for(source_cid)
         ref_lines = [
             f"- 原会话 ID：`{source_cid}`（标题：{source_title}）",
-            f"- 原会话日志：`{BRAIN_DIR / source_cid / '.system_generated' / 'logs' / 'transcript.jsonl'}`",
+            f"- 原会话日志：`{src_bdir / '.system_generated' / 'logs' / 'transcript.jsonl'}`",
         ]
         for a in arts:
-            ref_lines.append(f"- 原会话产物：`{BRAIN_DIR / source_cid / a['name']}`")
+            ref_lines.append(f"- 原会话产物：`{src_bdir / a['name']}`")
 
         next_instruction = next_prompt if next_prompt else HANDOFF_STANDBY_INSTRUCTION
         initial_prompt = (
@@ -2532,7 +2766,7 @@ def _path_sig(p: Path) -> tuple[int, int]:
 
 
 def _transcript_path(cid: str) -> Path:
-    return BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    return _brain_dir_for(cid) / ".system_generated" / "logs" / "transcript.jsonl"
 
 
 def _normalize_hhmm(raw: Any, fallback: str) -> str:
@@ -2770,8 +3004,14 @@ def _get_watch_summary_and_events(
 def _notification_watcher_loop() -> None:
     """Zero-idle-cost state observer for Channel A notifications (stat-gated, tail-only)."""
     wal_path = Path(str(DB_PATH) + "-wal")
+    cli_wal_path = Path(str(CLI_DB_PATH) + "-wal")
     initialized = False
-    last_db_sig: tuple[tuple[int, int], tuple[int, int]] = ((0, 0), (0, 0))
+    last_db_sig: tuple[tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int]] = (
+        (0, 0),
+        (0, 0),
+        (0, 0),
+        (0, 0),
+    )
     last_tracked_sigs: dict[str, tuple[int, int]] = {}
     snapshots: dict[str, dict[str, Any]] = {}
     notified_ask: set[tuple[str, int]] = set()
@@ -2788,10 +3028,15 @@ def _notification_watcher_loop() -> None:
         _WATCHER_STATS["ticks"] += 1
         _WATCHER_STATS["last_tick_at"] = round(now, 3)
 
-        if not DB_PATH.exists():
+        if not DB_PATH.exists() and not CLI_DB_PATH.exists() and not _CLI_BACKEND.list_active_runs():
             continue
 
-        cur_db_sig = (_path_sig(DB_PATH), _path_sig(wal_path))
+        cur_db_sig = (
+            _path_sig(DB_PATH),
+            _path_sig(wal_path),
+            _path_sig(CLI_DB_PATH),
+            _path_sig(cli_wal_path),
+        )
         cur_tracked_sigs: dict[str, tuple[int, int]] = {}
         changed_cids: set[str] = set()
         for cid in tracked_cids:
@@ -2805,19 +3050,11 @@ def _notification_watcher_loop() -> None:
 
         t0 = time.perf_counter()
         try:
-            con = open_ro_db()
-            cur = con.cursor()
-            rows = cur.execute(
-                """
-                SELECT conversation_id, title, preview, step_count, last_modified_time,
-                       status, project_id, parent_conversation_id, not_fully_idle, killed
-                FROM conversation_summaries
-                WHERE last_modified_time NOT LIKE '0001-%'
-                ORDER BY last_modified_time DESC
-                LIMIT 120
-                """
-            ).fetchall()
-            con.close()
+            merged_rows = _query_merged_conversation_rows(limit=120)
+            rows = [
+                (r[0], r[1], r[2], r[3], r[4], r[6], r[8], r[9], r[10], r[11])
+                for r in merged_rows
+            ]
         except Exception as exc:
             log(f"notification watcher db read error: {exc}")
             continue
@@ -2890,6 +3127,8 @@ def _notification_watcher_loop() -> None:
             eff_status, status_detail = _apply_recent_send_bridge(
                 cid, raw_status, raw_detail, act
             )
+            if _CLI_BACKEND.is_running(cid):
+                eff_status, status_detail = "running", "cli_running"
             waiting_input = bool(act.get("waiting_input"))
             pending_q_step = int(act.get("pending_question_step") or 0)
             pending_q_preview = str(act.get("pending_question_preview") or "")
@@ -3255,50 +3494,48 @@ class BoardHandler(BaseHTTPRequestHandler):
                 return 0, 0
 
         def _conv_db_sig(target_cid: str) -> tuple[Any, ...]:
-            if not target_cid or not DB_PATH.exists():
+            if not target_cid:
                 return ()
             try:
-                con = open_ro_db()
-                cur = con.cursor()
-                r = cur.execute(
-                    "SELECT status, not_fully_idle, killed, step_count FROM conversation_summaries WHERE conversation_id = ?",
-                    (target_cid,),
-                ).fetchone()
-                sub_rows = cur.execute(
-                    """
-                    SELECT conversation_id, status, step_count, not_fully_idle, killed
-                    FROM conversation_summaries
-                    WHERE parent_conversation_id = ?
-                    ORDER BY last_modified_time DESC
-                    LIMIT 8
-                    """,
-                    (target_cid,),
-                ).fetchall()
-                con.close()
+                row = _query_single_conversation_row(target_cid)
+                r = (row[6], row[11], row[12], row[3]) if row else None
+                sub_rows = _query_subagent_rows(target_cid, limit=8)
                 sub_sig = tuple(
                     (
                         sr[0],
-                        sr[1],
-                        sr[2],
                         sr[3],
                         sr[4],
+                        sr[6],
+                        sr[7],
                         _sig(_transcript_path(sr[0]))
-                        if (sr[1] == "CASCADE_RUN_STATUS_RUNNING" or (sr[3] and not sr[4]))
+                        if (sr[3] == "CASCADE_RUN_STATUS_RUNNING" or (sr[6] and not sr[7]))
                         else (0, 0),
                     )
                     for sr in sub_rows
                 )
-                return (r, sub_sig)
+                return (r, sub_sig, _CLI_BACKEND.get_run_version(target_cid))
             except Exception:
                 return ()
 
         wal_path = Path(str(DB_PATH) + "-wal")
-        tpath = _transcript_path(cid) if cid else None
-        cdir = BRAIN_DIR / cid if cid else None
+        cli_wal_path = Path(str(CLI_DB_PATH) + "-wal")
 
-        last_db_sig = (_sig(DB_PATH), _sig(wal_path))
+        def _current_conv_paths(target_cid: str) -> tuple[Path, Path]:
+            bd = _brain_dir_for(target_cid)
+            return bd / ".system_generated" / "logs" / "transcript.jsonl", bd
+
+        last_db_sig = (
+            _sig(DB_PATH),
+            _sig(wal_path),
+            _sig(CLI_DB_PATH),
+            _sig(cli_wal_path),
+        )
         last_state_ver = _BOARD_STATE_VERSION
-        last_conv_sig = (_sig(tpath), _sig(cdir), _conv_db_sig(cid)) if tpath and cdir else None
+        if cid:
+            tpath0, cdir0 = _current_conv_paths(cid)
+            last_conv_sig: tuple[Any, ...] | None = (_sig(tpath0), _sig(cdir0), _conv_db_sig(cid))
+        else:
+            last_conv_sig = None
         last_ping = time.time()
 
         try:
@@ -3306,7 +3543,12 @@ class BoardHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
             while True:
                 time.sleep(1.2)
-                cur_db_sig = (_sig(DB_PATH), _sig(wal_path))
+                cur_db_sig = (
+                    _sig(DB_PATH),
+                    _sig(wal_path),
+                    _sig(CLI_DB_PATH),
+                    _sig(cli_wal_path),
+                )
                 cur_state_ver = _BOARD_STATE_VERSION
                 db_changed = cur_db_sig != last_db_sig
                 state_changed = cur_state_ver != last_state_ver
@@ -3316,7 +3558,8 @@ class BoardHandler(BaseHTTPRequestHandler):
                     self.wfile.write(b"event: list_updated\ndata: {}\n\n")
                     self.wfile.flush()
 
-                if tpath and cdir:
+                if cid:
+                    tpath, cdir = _current_conv_paths(cid)
                     prev_sub_active = bool(
                         last_conv_sig
                         and len(last_conv_sig) >= 3
@@ -3329,7 +3572,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                     )
                     cur_row_sig = (
                         _conv_db_sig(cid)
-                        if (db_changed or prev_sub_active)
+                        if (db_changed or state_changed or prev_sub_active or _CLI_BACKEND.is_running(cid))
                         else (last_conv_sig[2] if last_conv_sig else ())
                     )
                     cur_conv_sig = (_sig(tpath), _sig(cdir), cur_row_sig)
@@ -3439,6 +3682,7 @@ class BoardHandler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
 
         if path == "/api/health":
+            eff_backend = _effective_send_backend()
             self._send_json(
                 200,
                 {
@@ -3447,8 +3691,12 @@ class BoardHandler(BaseHTTPRequestHandler):
                     "version": SERVER_VERSION,
                     "sidecar_id": SIDECAR_ID,
                     "platform": sys.platform,
+                    "send_backend": eff_backend,
+                    "send_backend_mode": SEND_BACKEND_MODE,
                     "ls_ready": bool(_ls_address() and _csrf_token()),
                     "agentapi_ready": bool(_agentapi_bin()),
+                    "cli_ready": bool(_CLI_BACKEND.cli_bin),
+                    "cli_active_runs": len(_CLI_BACKEND.list_active_runs()),
                     "stop_hook_ready": _is_stop_hook_configured(),
                 },
             )
@@ -3466,6 +3714,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                     },
                 )
                 return
+            eff_backend = _effective_send_backend()
             self._send_json(
                 200,
                 {
@@ -3473,14 +3722,13 @@ class BoardHandler(BaseHTTPRequestHandler):
                     "auth_required": _auth_enabled(),
                     "version": SERVER_VERSION,
                     "capabilities": {
-                        "can_send_message": bool(_agentapi_bin()),
-                        "can_create_conversation": bool(
-                            (_ls_address() and _csrf_token()) or _agentapi_bin()
-                        ),
+                        "send_backend": eff_backend,
+                        "can_send_message": eff_backend in ("sidecar", "cli"),
+                        "can_create_conversation": eff_backend in ("sidecar", "cli"),
                         "can_update_annotations": bool(_ls_address() and _csrf_token()),
                         "can_upload": True,
                         "can_notifications": True,
-                        "can_stop": _is_stop_hook_configured(),
+                        "can_stop": _is_stop_hook_configured() or eff_backend == "cli",
                     },
                 },
             )
@@ -3599,7 +3847,7 @@ class BoardHandler(BaseHTTPRequestHandler):
             if not UUID_RE.match(cid) or not SAFE_FILENAME_RE.match(fname):
                 self._send_json(400, {"error": "非法参数"})
                 return
-            cdir = (BRAIN_DIR / cid).resolve()
+            cdir = _brain_dir_for(cid).resolve()
             fpath = (cdir / fname).resolve()
             try:
                 fpath.relative_to(cdir)
@@ -3788,18 +4036,9 @@ class BoardHandler(BaseHTTPRequestHandler):
             is_read = bool(body.get("read", True))
             if is_read:
                 last_mod, step_cnt = "", 0
-                if DB_PATH.exists():
-                    try:
-                        con = open_ro_db()
-                        r = con.execute(
-                            "SELECT last_modified_time, step_count FROM conversation_summaries WHERE conversation_id = ?",
-                            (cid,),
-                        ).fetchone()
-                        con.close()
-                        if r:
-                            last_mod, step_cnt = str(r[0] or ""), int(r[1] or 0)
-                    except Exception:
-                        pass
+                r = _query_single_conversation_row(cid)
+                if r:
+                    last_mod, step_cnt = str(r[4] or ""), int(r[3] or 0)
                 _mark_conversation_read(cid, last_mod, step_cnt)
             else:
                 _set_conversation_unread(cid)
@@ -3874,7 +4113,48 @@ class BoardHandler(BaseHTTPRequestHandler):
             title = str(body.get("title") or "").strip()
 
             t0 = time.time()
-            # Preferred: official ConversationService/CreateConversation (supports dynamic projectId)
+            eff_backend = _effective_send_backend()
+            if eff_backend == "readonly":
+                self._send_json(
+                    503,
+                    {
+                        "error": "当前为只读模式：未检测到桌面端 Sidecar 注入环境，也未找到官方 Antigravity CLI (agy)。"
+                    },
+                )
+                return
+
+            if eff_backend == "cli":
+                cwd = resolve_project_cwd(project_id, PROJECTS_DIR)
+                ok, new_cid, cli_err = _CLI_BACKEND.start_new_conversation(
+                    prompt=prompt,
+                    project_id=project_id,
+                    cwd=cwd,
+                    model=model,
+                    title=title,
+                    uploads_dir=UPLOADS_DIR,
+                )
+                dur = int((time.time() - t0) * 1000)
+                if not ok or not new_cid:
+                    log(f"CLI new conversation failed ({dur}ms): {cli_err}")
+                    self._send_json(502, {"error": f"新建 CLI 会话失败: {cli_err}"})
+                    return
+                _mark_cid_auto_watched(new_cid)
+                log(
+                    f"Created conversation {new_cid} via agy cli ({dur}ms, "
+                    f"cwd={cwd}, project={project_id or 'default'}, model={model or 'default'}, attachments={att_cnt})"
+                )
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "method": "agy cli",
+                        "conversation_id": new_cid,
+                        "duration_ms": dur,
+                    },
+                )
+                return
+
+            # Preferred (sidecar mode): official ConversationService/CreateConversation (supports dynamic projectId)
             req_payload: dict[str, Any] = {"prompt": [{"text": prompt}]}
             if project_id and project_id not in ("outside-of-project", "default-cli-project"):
                 req_payload["projectId"] = project_id
@@ -3942,7 +4222,7 @@ class BoardHandler(BaseHTTPRequestHandler):
             )
             return
 
-        # Send message to an existing desktop conversation
+        # Send message to an existing conversation (sidecar or CLI backend)
         m_msg = re.match(r"^/api/conversations/([^/]+)/messages$", path)
         if m_msg:
             cid = m_msg.group(1)
@@ -3968,6 +4248,60 @@ class BoardHandler(BaseHTTPRequestHandler):
 
             t0 = time.time()
             _clear_stop_flag(cid)
+            eff_backend = _effective_send_backend()
+            if eff_backend == "readonly":
+                self._send_json(
+                    503,
+                    {
+                        "error": "当前为只读模式：未检测到桌面端 Sidecar 注入环境，也未找到官方 Antigravity CLI (agy)。"
+                    },
+                )
+                return
+
+            if eff_backend == "cli":
+                if not _CLI_BACKEND.is_cli_conversation(cid):
+                    self._send_json(
+                        409,
+                        {
+                            "error": "当前为 Antigravity CLI 后端，桌面 App 原生会话仅支持只读浏览；请点击右上角「新建会话」在同一项目下开启 CLI 双向会话。"
+                        },
+                    )
+                    return
+                row = _query_single_conversation_row(cid)
+                ws_raw = str(row[5] or "") if row else ""
+                pid = str(row[8] or "") if row else ""
+                cwd = resolve_project_cwd(pid, PROJECTS_DIR, workspace_uris_raw=ws_raw)
+                ok, cli_err = _CLI_BACKEND.send_message(
+                    cid=cid,
+                    content=content,
+                    cwd=cwd,
+                    uploads_dir=UPLOADS_DIR,
+                )
+                dur = int((time.time() - t0) * 1000)
+                if not ok:
+                    log(f"agy cli send_message to {cid} failed ({dur}ms): {cli_err}")
+                    status_code = 409 if "正在执行中" in cli_err else 502
+                    self._send_json(status_code, {"error": f"发送失败: {cli_err}"})
+                    return
+
+                with _HANDOFF_LOCK:
+                    _HANDOFF_SUPPRESSED_SOURCES.pop(cid, None)
+                    _HANDOFF_STANDBY_TARGETS.pop(cid, None)
+                act = _get_transcript_activity(cid)
+                _mark_conversation_read(cid, act["last_reply_at"], act["last_step"], activity=act)
+                _record_recent_send(cid, act)
+                _mark_cid_auto_watched(cid)
+                log(f"Sent message to {cid} via agy cli ({dur}ms, cwd={cwd}, attachments={att_cnt})")
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "method": "agy cli",
+                        "duration_ms": dur,
+                    },
+                )
+                return
+
             args = ["send-message", f"--title={msg_title}", "--", cid, tagged_content]
             ok, stdout, stderr = run_agentapi(args, timeout=20.0)
             dur = int((time.time() - t0) * 1000)
@@ -3997,7 +4331,7 @@ class BoardHandler(BaseHTTPRequestHandler):
             )
             return
 
-        # Request emergency stop for a running conversation via official lifecycle hook
+        # Request emergency stop for a running conversation (direct process stop for CLI, hook flag for Sidecar)
         m_stop = re.match(r"^/api/conversations/([^/]+)/stop$", path)
         if m_stop:
             cid = m_stop.group(1)
@@ -4007,12 +4341,30 @@ class BoardHandler(BaseHTTPRequestHandler):
             body, _ = self._read_json_body(16 * 1024)
             custom_msg = str((body or {}).get("message") or "").strip()
 
+            if _CLI_BACKEND.is_running(cid):
+                stopped, reason = _CLI_BACKEND.stop_conversation(cid)
+                _clear_stop_flag(cid)
+                log(f"Stopped active CLI process for {cid} (stopped={stopped}, reason={reason})")
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "already_idle": not stopped,
+                        "stop_pending": False,
+                        "stopped_cli_process": stopped,
+                        "stopped_subagents": 0,
+                    },
+                )
+                return
+
             db_status = ""
             db_nfi = 0
             db_killed = 0
-            if DB_PATH.exists():
+            for db_file in (CLI_DB_PATH, DB_PATH) if _CLI_BACKEND.is_cli_conversation(cid) else (DB_PATH, CLI_DB_PATH):
+                if not db_file.exists():
+                    continue
                 try:
-                    conn = open_ro_db()
+                    conn = open_ro_db_at(db_file)
                     try:
                         r = conn.execute(
                             "SELECT status, not_fully_idle, killed FROM conversation_summaries WHERE conversation_id = ?",
@@ -4020,10 +4372,11 @@ class BoardHandler(BaseHTTPRequestHandler):
                         ).fetchone()
                         if r:
                             db_status, db_nfi, db_killed = r[0] or "", r[1] or 0, r[2] or 0
+                            break
                     finally:
                         conn.close()
                 except Exception:
-                    pass
+                    continue
             ls_data, _ = call_conversation_service(
                 "GetConversation", {"conversationId": cid}, timeout=2.0
             )
@@ -4173,8 +4526,9 @@ def main() -> None:
 
     log(
         f"Starting AGY Remote v{SERVER_VERSION} on http://{BIND_HOST}:{BIND_PORT} "
-        f"(auth={'on' if _auth_enabled() else 'off'}, ls={'ok' if _ls_address() else 'missing'}, "
-        f"agentapi={'ok' if _agentapi_bin() else 'missing'}, stop_hook={'ok' if _is_stop_hook_configured() else 'missing'})"
+        f"(auth={'on' if _auth_enabled() else 'off'}, send_backend={_effective_send_backend()}, "
+        f"ls={'ok' if _ls_address() else 'missing'}, agentapi={'ok' if _agentapi_bin() else 'missing'}, "
+        f"cli={'ok' if _CLI_BACKEND.cli_bin else 'missing'}, stop_hook={'ok' if _is_stop_hook_configured() else 'missing'})"
     )
     trigger_ls_annotations_refresh(False, force=True)
 
@@ -4201,6 +4555,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        _CLI_BACKEND.shutdown_all()
         server.server_close()
 
 

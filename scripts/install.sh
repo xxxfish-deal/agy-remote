@@ -200,11 +200,17 @@ mkdir -p "$SIDECAR_DIR" "$HOOKS_DIR"
 echo "[3/5] Installing sidecar to $SIDECAR_DIR ..."
 if [ "$DEV_SYMLINK" = "1" ]; then
   ln -sfn "$REPO_DIR/server/server.py" "$SIDECAR_DIR/server.py"
+  if [ -f "$REPO_DIR/server/cli_backend.py" ]; then
+    ln -sfn "$REPO_DIR/server/cli_backend.py" "$SIDECAR_DIR/cli_backend.py"
+  fi
   rm -rf "$SIDECAR_DIR/web"
   ln -sfn "$REPO_DIR/server/web" "$SIDECAR_DIR/web"
 else
   cp "$REPO_DIR/server/server.py" "$SIDECAR_DIR/server.py"
   chmod +x "$SIDECAR_DIR/server.py"
+  if [ -f "$REPO_DIR/server/cli_backend.py" ]; then
+    cp "$REPO_DIR/server/cli_backend.py" "$SIDECAR_DIR/cli_backend.py"
+  fi
   rm -rf "$SIDECAR_DIR/web"
   cp -R "$REPO_DIR/server/web" "$SIDECAR_DIR/web"
 fi
